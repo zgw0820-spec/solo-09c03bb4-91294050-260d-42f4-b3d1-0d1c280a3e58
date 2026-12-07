@@ -53,8 +53,10 @@ services:
       KEY_FILE: /certs/terminal-a.key
       CA_FILE: /certs/ca.crt
       INTERVAL_MS: "3000"
+      JOURNAL_FILE: /data/terminal-a-journal.json
     volumes:
       - ./certs:/certs:ro
+      - server-data:/data
     depends_on:
       server:
         condition: service_healthy
@@ -70,8 +72,10 @@ services:
       KEY_FILE: /certs/terminal-b.key
       CA_FILE: /certs/ca.crt
       INTERVAL_MS: "4000"
+      JOURNAL_FILE: /data/terminal-b-journal.json
     volumes:
       - ./certs:/certs:ro
+      - server-data:/data
     depends_on:
       server:
         condition: service_healthy
@@ -90,6 +94,29 @@ services:
     depends_on:
       server:
         condition: service_healthy
+
+  # 断线续办自测：脚本内部自行拉起 A/B/C 三台故障注入接收端（容器内 127.0.0.1 高位端口），
+  # 驱动 terminal/lib/runner.js 验证：受理无号→受理待核对；有号→原号续办到完整回执；
+  # 时限/重试用尽→待核对并继续下一笔；管理 API 按号核对。
+  # 运行：docker compose --profile test run --rm recovery-selftest
+  recovery-selftest:
+    build: .
+    image: mtls-demo-app
+    profiles: ["test"]
+    command: ["node", "test/recovery-scenario.js"]
+    environment:
+      CERT_DIR: /certs
+      RECOVERY_MTLS_PORT: "8444"
+      RECOVERY_ADMIN_PORT: "8081"
+      RECOVERY_MTLS_PORT_B: "8445"
+      RECOVERY_ADMIN_PORT_B: "8082"
+      RECOVERY_MTLS_PORT_C: "8446"
+      RECOVERY_ADMIN_PORT_C: "8083"
+    volumes:
+      - ./certs:/certs:ro
+    depends_on:
+      certgen:
+        condition: service_completed_successfully
 
 volumes:
   server-data:

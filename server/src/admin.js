@@ -8,7 +8,7 @@ const { renderPage } = require('./page');
 
 const FP_RE = /^[0-9A-F]{2}(:[0-9A-F]{2}){31}$/; // SHA-256 指纹 AA:BB:...
 
-function createAdminServer(store) {
+function createAdminServer(store, faults = null) {
   return http.createServer(async (req, res) => {
     try {
       const url = new URL(req.url, 'http://localhost');
@@ -25,6 +25,25 @@ function createAdminServer(store) {
 
       if (req.method === 'GET' && url.pathname === '/api/state') {
         return sendJson(res, 200, store.publicState());
+      }
+
+      // 按上传号查询接收端收尾状态与回执编号（支持完整号或前缀）
+      if (req.method === 'GET' && url.pathname === '/api/uploads/lookup') {
+        const q = url.searchParams.get('q') || '';
+        return sendJson(res, 200, { query: q, matches: store.findUploadsByQuery(q) });
+      }
+
+      // 上传详情：完整 UUID 精确查询
+      const mUpload = url.pathname.match(/^\/api\/uploads\/([0-9a-fA-F-]{36})$/);
+      if (req.method === 'GET' && mUpload) {
+        const u = store.getUpload(mUpload[1]);
+        if (!u) return sendJson(res, 404, { error: 'upload not found' });
+        return sendJson(res, 200, { upload: u });
+      }
+
+      // 断线故障注入规则的触发统计（仅演示/自测启用时存在）
+      if (req.method === 'GET' && url.pathname === '/api/fault-inject') {
+        return sendJson(res, 200, { faultInject: faults ? faults.stats() : null });
       }
 
       if (req.method === 'POST' && url.pathname === '/api/revoke') {

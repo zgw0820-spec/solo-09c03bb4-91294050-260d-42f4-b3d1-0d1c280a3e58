@@ -29,6 +29,8 @@ function renderPage() {
   button { background: #b91c1c; color: #fff; border: 0; border-radius: 6px; padding: 5px 12px; font-size: 13px; cursor: pointer; }
   button:hover { background: #991b1b; }
   button:disabled { background: #cbd5e1; cursor: default; }
+  button.ghost { background: #e2e8f0; color: #1f3a5f; padding: 2px 10px; font-size: 12px; }
+  button.ghost:hover { background: #cbd5e1; }
   input { padding: 6px 8px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 13px; }
   .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
   .empty { color: #94a3b8; font-size: 13px; padding: 6px 0; }
@@ -36,12 +38,17 @@ function renderPage() {
   #toast.ok { background: #166534; color: #fff; }
   #toast.err { background: #991b1b; color: #fff; }
   .meta { color: #64748b; font-size: 12px; }
+  .lookup-card { border: 1px solid #e2e8f0; border-radius: 8px; padding: 12px 14px; margin-top: 10px; background: #f8fafc; }
+  .lookup-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 6px 18px; font-size: 13px; }
+  .lookup-grid .k { color: #64748b; font-size: 12px; }
+  .lookup-grid .v { word-break: break-all; }
+  .lookup-card + .lookup-card { margin-top: 8px; }
 </style>
 </head>
 <body>
 <header>
   <h1>巡检终端证书管理台</h1>
-  <div class="sub">双向 TLS 接收端运行中 · 停用即时生效（按请求判定，复用连接同样拦截） · <span id="clock"></span></div>
+  <div class="sub">双向 TLS 接收端运行中 · 停用即时生效（按请求判定，复用连接同样拦截） · 断线后终端凭原上传号续办、凭完整回执记账 · <span id="clock"></span></div>
 </header>
 <main>
   <section>
@@ -66,6 +73,17 @@ function renderPage() {
   <section>
     <h2>尚未收尾的上传（已受理、待提交）</h2>
     <div id="pending"></div>
+  </section>
+
+  <section>
+    <h2>按上传号查询：接收端收尾状态与回执编号</h2>
+    <div class="row">
+      <input id="lookup-q" class="mono" size="56" placeholder="上传号 UUID（完整或前 8 位以上前缀），如 1ae3391c-…">
+      <button onclick="lookupUpload()">查询</button>
+      <button class="ghost" onclick="clearLookup()">清除</button>
+      <span class="meta">终端“待核对”的原上传号可在此核对接收端是否已收尾、回执编号是多少</span>
+    </div>
+    <div id="lookup-result"></div>
   </section>
 
   <section>
@@ -137,19 +155,20 @@ function renderRevocations(list) {
 
 function renderPending(list) {
   if (!list.length) return '<div class="empty">暂无待收尾上传</div>';
-  return '<table><tr><th>上传 ID</th><th>终端 CN</th><th>大小</th><th>SHA-256</th><th>受理时间</th></tr>' +
+  return '<table><tr><th>上传 ID</th><th>终端 CN</th><th>大小</th><th>SHA-256</th><th>受理时间</th><th>查询</th></tr>' +
     list.map((u) => '<tr>' +
       '<td class="mono">' + esc(u.id.slice(0, 8)) + '…</td>' +
       '<td>' + esc(u.cn || '-') + '</td>' +
       '<td>' + u.bytes + ' B</td>' +
       '<td class="mono" title="' + esc(u.sha256) + '">' + esc(u.sha256.slice(0, 12)) + '…</td>' +
       '<td>' + fmtT(u.createdAt) + '</td>' +
+      '<td><button class="ghost" onclick=\\'lookupUpload("' + u.id + '")\\'>按号查询</button></td>' +
     '</tr>').join('') + '</table>';
 }
 
 function renderRecent(list) {
   if (!list.length) return '<div class="empty">暂无上传</div>';
-  return '<table><tr><th>上传 ID</th><th>终端 CN</th><th>状态</th><th>受理时间</th><th>收尾时间</th><th>回执</th></tr>' +
+  return '<table><tr><th>上传 ID</th><th>终端 CN</th><th>状态</th><th>受理时间</th><th>收尾时间</th><th>回执编号</th><th>查询</th></tr>' +
     list.map((u) => '<tr>' +
       '<td class="mono">' + esc(u.id.slice(0, 8)) + '…</td>' +
       '<td>' + esc(u.cn || '-') + '</td>' +
@@ -157,7 +176,76 @@ function renderRecent(list) {
       '<td>' + fmtT(u.createdAt) + '</td>' +
       '<td>' + fmtT(u.finalizedAt) + '</td>' +
       '<td class="mono">' + (u.receipt ? esc(u.receipt.receiptId.slice(0, 8)) + '…' : '-') + '</td>' +
+      '<td><button class="ghost" onclick=\\'lookupUpload("' + u.id + '")\\'>按号查询</button></td>' +
     '</tr>').join('') + '</table>';
+}
+
+// ---- 按上传号查询接收端收尾状态 / 回执编号 ----
+let lastLookupQ = null;
+
+async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); toast('已复制到剪贴板', true); }
+  catch { prompt('复制以下内容：', text); }
+}
+
+function renderLookupCard(u) {
+  const done = u.status === 'finalized' && u.receipt;
+  const statusTag = done
+    ? '<span class="tag ok">接收端已收尾（有完整回执）</span>'
+    : '<span class="tag warn">接收端待收尾（已受理，尚未取到回执）</span>';
+  return '<div class="lookup-card">' +
+    '<div class="row" style="justify-content:space-between">' +
+      '<div>' + statusTag + ' <span class="meta">终端：' + esc(u.cn || '-') + (u.tag ? ' · 标记 ' + esc(u.tag) : '') + '</span></div>' +
+      '<button class="ghost" onclick=\\'copyText("' + u.id + '")\\'>复制上传号</button>' +
+    '</div>' +
+    '<div class="lookup-grid" style="margin-top:8px">' +
+      '<div><div class="k">上传号 uploadId</div><div class="v mono" title="' + esc(u.id) + '">' + esc(u.id) + '</div></div>' +
+      '<div><div class="k">回执编号 receiptId</div>' +
+        (u.receipt
+          ? '<div class="v mono" title="' + esc(u.receipt.receiptId) + '">' + esc(u.receipt.receiptId) + '</div>'
+          : '<div class="v meta">尚无回执（未收尾或收尾响应中断）</div>') +
+      '</div>' +
+      '<div><div class="k">受理时间</div><div class="v">' + fmtT(u.createdAt) + '</div></div>' +
+      '<div><div class="k">收尾时间</div><div class="v">' + fmtT(u.finalizedAt) + '</div></div>' +
+      '<div><div class="k">正文字节 / SHA-256</div><div class="v mono">' + u.bytes + ' B · ' + esc(u.sha256.slice(0, 24)) + '…</div></div>' +
+      '<div><div class="k">回执签发时间 / HMAC</div><div class="v mono">' + (u.receipt ? fmtT(u.receipt.issuedAt) + ' · ' + esc(u.receipt.signature.slice(0, 16)) + '…' : '-') + '</div>' +
+    '</div>' +
+  '</div>';
+}
+
+async function refreshLookup(q) {
+  const box = $('lookup-result');
+  try {
+    const r = await fetch('/api/uploads/lookup?q=' + encodeURIComponent(q));
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      box.innerHTML = '<div class="lookup-card"><span class="tag bad">查询失败：' + esc(j.error || r.status) + '</span></div>';
+      return;
+    }
+    const matches = j.matches || [];
+    if (!matches.length) {
+      box.innerHTML = '<div class="lookup-card"><div class="empty">未找到上传号 <span class="mono">' + esc(q) + '</span>。' +
+        '若该笔在受理应答阶段断线且终端未拿到上传号，接收端可能留有一笔“待收尾”孤儿记录，可在上方列表按时间/SHA 核对。</div></div>';
+      return;
+    }
+    box.innerHTML = matches.map(renderLookupCard).join('');
+  } catch (e) {
+    box.innerHTML = '<div class="lookup-card"><span class="tag bad">查询请求失败：' + esc(e.message) + '</span></div>';
+  }
+}
+
+function lookupUpload(q) {
+  const query = (typeof q === 'string' && q) ? q : $('lookup-q').value.trim();
+  if (!query) { toast('请输入上传号', false); return; }
+  $('lookup-q').value = query;
+  lastLookupQ = query;
+  refreshLookup(query);
+}
+
+function clearLookup() {
+  lastLookupQ = null;
+  $('lookup-q').value = '';
+  $('lookup-result').innerHTML = '';
 }
 
 async function refresh() {
@@ -169,6 +257,7 @@ async function refresh() {
     $('pending').innerHTML = renderPending(s.pendingUploads);
     $('recent').innerHTML = renderRecent(s.recentUploads);
     $('clock').textContent = '页面刷新于 ' + new Date().toLocaleTimeString('zh-CN', { hour12: false });
+    if (lastLookupQ) refreshLookup(lastLookupQ); // 3 秒自动刷新查询结果，便于观察收尾状态变化
   } catch (e) {
     $('clock').textContent = '状态获取失败：' + e.message;
   }

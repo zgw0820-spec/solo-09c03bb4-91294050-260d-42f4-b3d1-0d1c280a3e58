@@ -1,0 +1,96 @@
+# 本地断线演示（Docker Compose 版）：
+#   docker compose -f docker-compose.demo.yml -p mtls-demo up --build
+#
+# 建议显式 -p mtls-demo，避免与主栈（默认项目名取目录名 workspace）的同名
+# certgen/server 服务互相覆盖；重放前先：
+#   docker compose -f docker-compose.demo.yml -p mtls-demo down -v
+#
+# 链路：certgen → 故障注入接收端（FAULT_PROFILE=demo，服务名沿用 server 以匹配证书 SAN）
+#       → demo-terminal（真实终端 CLI，4 笔脚本化报告后退出）
+#       → demo-verify（读共享卷里的终端 journal，调管理 API 按上传号对账）
+#
+# 演示结束后可打开 http://localhost:8080/ 在“按上传号查询”里核对；
+# 清理：docker compose -f docker-compose.demo.yml -p mtls-demo down -v
+#
+# 宿主机无 Docker 时请用：npm run demo（即 test/demo-disconnect.sh，等效链路）。
+
+services:
+  certgen:
+    build: .
+    image: mtls-demo-app
+    command: ["bash", "scripts/gen-certs.sh", "/certs"]
+    volumes:
+      - ./certs:/certs
+
+  # 服务名必须是 server：服务器证书 SAN 含 DNS:server，终端按主机名校验证书。
+  server:
+    build: .
+    image: mtls-demo-app
+    command: ["node", "server/src/server.js"]
+    environment:
+      MTLS_PORT: "8443"
+      ADMIN_PORT: "8080"
+      CA_FILE: /certs/ca.crt
+      SERVER_CERT_FILE: /certs/server.crt
+      SERVER_KEY_FILE: /certs/server.key
+      DATA_FILE: /data/demo-state.json
+      FAULT_PROFILE: demo
+    ports:
+      - "8443:8443"   # 带故障注入的双向 TLS 接收端
+      - "8080:8080"   # 管理网页（可按上传号查询）
+    volumes:
+      - ./certs:/certs:ro
+      - demo-data:/data
+    depends_on:
+      certgen:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+
+  demo-terminal:
+    build: .
+    image: mtls-demo-app
+    command: ["node", "terminal/terminal.js"]
+    environment:
+      TERMINAL_NAME: demo-terminal
+      SERVER_URL: https://server:8443
+      CERT_FILE: /certs/terminal-a.crt
+      KEY_FILE: /certs/terminal-a.key
+      CA_FILE: /certs/ca.crt
+      JOURNAL_FILE: /data/demo-journal.json
+      INTERVAL_MS: "400"
+      MAX_REPORTS: "4"
+      CALL_LOG: "1"
+      CALL_TIMEOUT_MS: "5000"
+      RESUME_MAX_ATTEMPTS: "3"
+      RESUME_DEADLINE_MS: "20000"
+      RETRY_BASE_MS: "150"
+      RETRY_MAX_MS: "1000"
+    volumes:
+      - ./certs:/certs:ro
+      - demo-data:/data
+    depends_on:
+      server:
+        condition: service_healthy
+
+  demo-verify:
+    build: .
+    image: mtls-demo-app
+    command: ["node", "test/demo-verify.js"]
+    environment:
+      ADMIN_URL: http://server:8080
+      JOURNAL_FILE: /data/demo-journal.json
+    volumes:
+      - demo-data:/data:ro
+    depends_on:
+      demo-terminal:
+        condition: service_completed_successfully
+      server:
+        condition: service_healthy
+
+volumes:
+  demo-data:

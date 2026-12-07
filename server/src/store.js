@@ -49,6 +49,22 @@ class Store {
     return this.state.uploads[id] || null;
   }
 
+  // 管理页“按上传号查询”：支持完整 UUID 精确匹配，或 ≥8 位十六进制/连字符前缀匹配。
+  // 返回按受理时间倒序的记录数组（前缀可能命中多笔）。
+  findUploadsByQuery(q) {
+    const q0 = String(q || '').trim().toLowerCase();
+    if (!q0) return [];
+    const all = Object.values(this.state.uploads);
+    const exact = all.filter((u) => u.id.toLowerCase() === q0);
+    if (exact.length) return exact;
+    if (/^[0-9a-f-]{8,36}$/.test(q0)) {
+      return all
+        .filter((u) => u.id.toLowerCase().startsWith(q0))
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    }
+    return [];
+  }
+
   updateUpload(id, patch) {
     const u = this.state.uploads[id];
     if (!u) return null;

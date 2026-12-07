@@ -9,6 +9,7 @@ const https = require('https');
 const { Store } = require('./store');
 const { handleMtlsRequest } = require('./mtls-api');
 const { createAdminServer } = require('./admin');
+const { createFaultInjector } = require('./fault');
 const { sendJson } = require('./util');
 
 const env = (k, d) => (process.env[k] !== undefined ? process.env[k] : d);
@@ -20,6 +21,8 @@ const SERVER_KEY_FILE = env('SERVER_KEY_FILE', './certs/server.key');
 const DATA_FILE = env('DATA_FILE', './data/state.json');
 
 const store = new Store(DATA_FILE);
+// 断线故障注入默认关闭；仅本地演示/自测通过 FAULT_PROFILE / FAULT_RULES 启用。
+const faults = createFaultInjector();
 
 const tlsOptions = {
   key: fs.readFileSync(SERVER_KEY_FILE),
@@ -30,7 +33,7 @@ const tlsOptions = {
 };
 
 const mtlsServer = https.createServer(tlsOptions, (req, res) => {
-  handleMtlsRequest(req, res, store).catch((err) => {
+  handleMtlsRequest(req, res, store, faults).catch((err) => {
     console.error('[mtls] 请求处理异常:', err);
     if (!res.headersSent) sendJson(res, err.statusCode || 500, { error: err.message || 'internal error' });
   });
@@ -42,7 +45,7 @@ mtlsServer.on('tlsClientError', (err) => {
   console.log('[mtls] TLS 握手失败（如对端无证书/证书不受信）:', err.message);
 });
 
-const adminServer = createAdminServer(store);
+const adminServer = createAdminServer(store, faults);
 
 mtlsServer.listen(MTLS_PORT, () => {
   console.log(`[mtls] 双向 TLS 接收端监听 :${MTLS_PORT}（CA=${CA_FILE}）`);

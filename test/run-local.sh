@@ -34,3 +34,6 @@ node -e '
 
 SERVER_URL=https://localhost:8443 ADMIN_URL=http://127.0.0.1:8080 CERT_DIR=./certs \
   node test/scenario.js
+
+# 断线续办自测：脚本自行拉起 A/B/C 三台故障注入接收端（8444-8446 / 8081-8083）
+node test/recovery-scenario.js

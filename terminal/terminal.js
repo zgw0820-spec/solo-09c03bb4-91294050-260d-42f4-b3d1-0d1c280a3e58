@@ -1,69 +1,36 @@
 'use strict';
 
-// 样例巡检终端：持客户端证书，通过 keep-alive 复用同一条 HTTPS 连接，
-// 周期性执行 上传(受理) → 收尾(提交) → 取回执。
+// 样例巡检终端（CLI）：持客户端证书，通过 keep-alive 复用同一条 HTTPS 连接，
+// 周期性执行 上传(受理) → 续办收尾 → 取完整回执。
+//
+// 断线行为见 terminal/lib/runner.js：
+//   - 正常报送：单连接复用（日志 localPort 不变）；
+//   - 受理应答中断且无上传号：记“受理待核对”，跳过本笔继续下一笔；
+//   - 已拿到上传号：重连后用原号 finalize + receipt，取到完整回执才记完成；
+//   - 续办有时限(RESUME_DEADLINE_MS)与重试上限(RESUME_MAX_ATTEMPTS)，
+//     用尽后原上传号记“待核对”（写入 JOURNAL_FILE），继续上报下一笔；
+//   - 进程重启会先扫描 journal，把未完成记录用原号续办。
+//
 // 日志打印对端看到的本地端口 localPort：端口不变即说明连接被复用。
 
-const fs = require('fs');
-const https = require('https');
+const { TerminalRunner } = require('./lib/runner');
 
-const TERMINAL_NAME = process.env.TERMINAL_NAME || 'terminal-a';
-const SERVER_URL = process.env.SERVER_URL || 'https://localhost:8443';
-const CERT_FILE = process.env.CERT_FILE || `./certs/${TERMINAL_NAME}.crt`;
-const KEY_FILE = process.env.KEY_FILE || `./certs/${TERMINAL_NAME}.key`;
-const CA_FILE = process.env.CA_FILE || './certs/ca.crt';
 const INTERVAL_MS = Number(process.env.INTERVAL_MS || 3000);
+const MAX_REPORTS = Number(process.env.MAX_REPORTS || 0); // >0：处理 N 笔后退出（演示/自测用）
 
-const agent = new https.Agent({
-  keepAlive: true,
-  maxSockets: 1, // 强制单连接，直观展示“同一连接连续上传”
-  cert: fs.readFileSync(CERT_FILE),
-  key: fs.readFileSync(KEY_FILE),
-  ca: fs.readFileSync(CA_FILE),
-});
+const runner = new TerminalRunner();
+const log = (msg) => runner.log(msg);
 
-function call(method, path, body) {
-  return new Promise((resolve, reject) => {
-    const u = new URL(SERVER_URL);
-    let sock = null;
-    const req = https.request(
-      {
-        hostname: u.hostname,
-        port: u.port,
-        path,
-        method,
-        agent,
-        headers: { 'content-type': 'application/json' },
-      },
-      (res) => {
-        const chunks = [];
-        res.on('data', (c) => chunks.push(c));
-        res.on('end', () => {
-          let json = {};
-          try { json = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'); } catch { /* 忽略 */ }
-          resolve({ status: res.statusCode, localPort: sock ? sock.localPort : undefined, json });
-        });
-      }
-    );
-    req.on('socket', (s) => { sock = s; }); // 复用连接时也会触发，拿到的是同一条 socket
-    req.on('error', reject);
-    if (body !== undefined) req.write(JSON.stringify(body));
-    req.end();
-  });
-}
-
-const log = (msg) => console.log(`[${new Date().toISOString()}] [${TERMINAL_NAME}] ${msg}`);
-
-let seq = 0;
 let running = true;
+let reportsThisRun = 0;
 
-async function cycle() {
-  seq += 1;
-  const n = seq;
-  const payload = {
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function buildPayload(seq) {
+  return {
     kind: 'inspection-report',
-    terminal: TERMINAL_NAME,
-    seq: n,
+    terminal: runner.cfg.terminalName,
+    seq,
     metrics: {
       checkpoint: 'CP-' + (1 + Math.floor(Math.random() * 8)),
       temperature: +(15 + Math.random() * 20).toFixed(1),
@@ -72,33 +39,63 @@ async function cycle() {
     },
     ts: new Date().toISOString(),
   };
+}
+
+async function main() {
+  log(
+    `启动，目标 ${runner.cfg.serverUrl}，证书 ${runner.cfg.certFile}，每 ${INTERVAL_MS}ms 上报一次` +
+      `（正常报送复用同一连接；续办上限 ${runner.cfg.resumeMaxAttempts} 次 / 时限 ${runner.cfg.resumeDeadlineMs}ms；` +
+      `journal=${runner.cfg.journalFile}${MAX_REPORTS > 0 ? `；MAX_REPORTS=${MAX_REPORTS}` : ''}）`
+  );
+
+  // 重启/重连场景：先把 journal 里未完成的单子用原号收尾
   try {
-    const up = await call('POST', '/v1/uploads', payload);
-    if (up.status !== 201) {
-      log(`上传 #${n} 被拒绝: HTTP ${up.status} ${up.json.error || ''} (localPort=${up.localPort})`);
-      return;
-    }
-    const id = up.json.uploadId;
-    const fin = await call('POST', `/v1/uploads/${id}/finalize`);
-    if (fin.status !== 200) {
-      log(`上传 #${n} (${id.slice(0, 8)}…) 收尾失败: HTTP ${fin.status} ${fin.json.error || ''}`);
-      return;
-    }
-    const rc = await call('GET', `/v1/uploads/${id}/receipt`);
-    log(`上传 #${n} 完成: id=${id.slice(0, 8)}… 回执=${fin.json.receipt.receiptId.slice(0, 8)}… 取回执HTTP=${rc.status} (localPort=${up.localPort})`);
+    await runner.startupRecovery();
   } catch (err) {
-    log(`上传 #${n} 异常: ${err.message}`);
+    log(`启动续办扫描异常（不影响新上报）: ${err.message}`);
   }
-}
 
-async function loop() {
-  log(`启动，目标 ${SERVER_URL}，证书 ${CERT_FILE}，每 ${INTERVAL_MS}ms 上传一次（复用同一连接）`);
   while (running) {
-    await cycle();
-    await new Promise((r) => setTimeout(r, INTERVAL_MS));
+    if (MAX_REPORTS > 0 && reportsThisRun >= MAX_REPORTS) {
+      log(`已处理 ${reportsThisRun} 笔（MAX_REPORTS=${MAX_REPORTS}），终端正常退出`);
+      break;
+    }
+    const seq = runner.journal.maxSeq() + 1;
+    const n = seq;
+    try {
+      await runner.runReport(buildPayload(n), n);
+    } catch (err) {
+      // 状态机内部已消化传输错误；这里兜底任何意外，保证循环不被一笔报告拖死
+      log(`上传 #${n} 处理异常（已跳过本笔，继续后续）: ${err && err.stack ? err.message : err}`);
+    }
+    reportsThisRun += 1;
+
+    if (MAX_REPORTS > 0 && reportsThisRun >= MAX_REPORTS) {
+      log(`已处理 ${reportsThisRun} 笔（MAX_REPORTS=${MAX_REPORTS}），终端正常退出`);
+      break;
+    }
+    // 可被 SIGTERM/SIGINT 提前结束的等待
+    const waited = Math.min(INTERVAL_MS, 250);
+    let elapsed = 0;
+    while (running && elapsed < INTERVAL_MS) {
+      await sleep(waited);
+      elapsed += waited;
+    }
   }
+  runner.close();
+  process.exit(0);
 }
 
-process.on('SIGTERM', () => { running = false; });
-process.on('SIGINT', () => { running = false; });
-loop();
+process.on('SIGTERM', () => {
+  running = false;
+  log('收到 SIGTERM，停止上报循环');
+});
+process.on('SIGINT', () => {
+  running = false;
+  log('收到 SIGINT，停止上报循环');
+});
+
+main().catch((err) => {
+  console.error('终端致命错误:', err);
+  process.exit(1);
+});

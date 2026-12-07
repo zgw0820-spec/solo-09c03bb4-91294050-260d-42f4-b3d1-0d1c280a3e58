@@ -5,6 +5,12 @@ FROM node:22-bookworm-slim
 ENV NODE_ENV=production
 WORKDIR /app
 
+# certgen 服务通过 scripts/gen-certs.sh 调用 openssl 生成演示证书；
+# node:slim 默认不带 openssl CLI，这里显式装上（运行时的 mTLS 仍由 Node 内置 TLS 完成）。
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends openssl \
+    && rm -rf /var/lib/apt/lists/*
+
 COPY package.json ./
 COPY scripts ./scripts
 COPY server ./server

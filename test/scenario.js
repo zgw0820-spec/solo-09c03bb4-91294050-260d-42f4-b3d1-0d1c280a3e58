@@ -149,6 +149,40 @@ async function main() {
   check('待收尾列表包含 B 的未收尾上传', pendingIds.includes(upB2.json.uploadId));
   check('待收尾列表不含已收尾的 U1', !pendingIds.includes(u1));
 
+  // 9. 管理页按上传号查询接收端收尾状态与回执编号
+  const page = await fetch(ADMIN_URL + '/').then((r) => r.text());
+  check('管理页包含“按上传号查询”区块与查询接口',
+    page.includes('按上传号查询') && page.includes('/api/uploads/lookup'));
+
+  const lk1 = await adminCall('GET', `/api/uploads/lookup?q=${u1}`);
+  const mU1 = lk1.json.matches && lk1.json.matches[0];
+  check('按完整上传号查询 U1 → 已收尾且回执编号与收尾回执一致',
+    lk1.status === 200 && mU1 && mU1.id === u1 && mU1.status === 'finalized' &&
+    mU1.receipt && mU1.receipt.receiptId === fin1.json.receipt.receiptId,
+    mU1 && mU1.receipt ? `receipt=${mU1.receipt.receiptId.slice(0, 8)}…` : '-');
+
+  const lkPrefix = await adminCall('GET', `/api/uploads/lookup?q=${u1.slice(0, 8)}`);
+  check('按上传号前 8 位前缀查询可命中 U1',
+    lkPrefix.status === 200 && (lkPrefix.json.matches || []).some((u) => u.id === u1),
+    `命中 ${(lkPrefix.json.matches || []).length} 笔`);
+
+  const detail = await adminCall('GET', `/api/uploads/${u1}`);
+  check('上传详情接口返回 U1 完整记录（含完整回执）',
+    detail.status === 200 && detail.json.upload && detail.json.upload.receipt &&
+    detail.json.upload.receipt.uploadId === u1);
+
+  const lkB = await adminCall('GET', `/api/uploads/lookup?q=${upB2.json.uploadId.slice(0, 8)}`);
+  const mB2 = (lkB.json.matches || []).find((u) => u.id === upB2.json.uploadId);
+  check('查询 B 的待收尾上传 → 接收端状态 accepted 且无回执编号',
+    !!mB2 && mB2.status === 'accepted' && !mB2.receipt);
+
+  const lkNone = await adminCall('GET', '/api/uploads/lookup?q=00000000-0000-0000-0000-000000000000');
+  check('查询不存在的上传号 → 200 空匹配',
+    lkNone.status === 200 && Array.isArray(lkNone.json.matches) && lkNone.json.matches.length === 0);
+
+  const detail404 = await adminCall('GET', '/api/uploads/00000000-0000-0000-0000-000000000000');
+  check('上传详情接口对未知上传号返回 404', detail404.status === 404);
+
   console.log(`\n结果: ${passed} 通过, ${failed} 失败`);
   process.exit(failed === 0 ? 0 : 1);
 }
